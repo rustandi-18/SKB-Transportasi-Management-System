@@ -1,0 +1,1289 @@
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet(e) {
+  if (e && e.parameter && e.parameter.action) {
+    try {
+      const args = e.parameter.args ? JSON.parse(e.parameter.args) : [];
+      const result = dispatchApiAction(e.parameter.action, args);
+      return jsonResponse({ ok: true, data: result });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message });
+    }
+  }
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('SKB TMS - Sistem Distribusi')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+function doPost(e) {
+  try {
+    const rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const payload = JSON.parse(rawBody);
+    const action = String(payload.action || '').trim();
+    const args = Array.isArray(payload.args) ? payload.args : [];
+    const result = dispatchApiAction(action, args);
+    return jsonResponse({ ok: true, data: result });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err.message });
+  }
+}
+
+function dispatchApiAction(action, args) {
+  const allowedActions = {
+    registerUser: (a) => registerUser(a[0], a[1]),
+    loginUser: (a) => loginUser(a[0], a[1]),
+    getAdminPanelData: () => getAdminPanelData(),
+    updateUserRole: (a) => updateUserRole(a[0], a[1], a[2], a[3]),
+    getAppFullData: (a) => getAppFullData(a[0], a[1], a[2]),
+    updateData: (a) => updateData(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+    toggleVerifyTransfer: (a) => toggleVerifyTransfer(a[0], a[1], a[2]),
+    resetPaymentData: (a) => resetPaymentData(a[0], a[1]),
+    verifyDocumentFisik: (a) => verifyDocumentFisik(a[0], a[1]),
+    runDailyClose: (a) => runDailyClose(a[0]),
+    saveKPIDriver: (a) => saveKPIDriver(a[0], a[1], a[2], a[3], a[4]),
+    getKPIDriver: () => getKPIDriver(),
+    uploadMutasiData: (a) => uploadMutasiData(a[0], a[1]),
+    changeDriverUnit: (a) => changeDriverUnit(a[0], a[1], a[2]),
+    recordGeotagAction: (a) => recordGeotagAction(a[0]),
+    getGeotagLogs: () => getGeotagLogs(),
+    recordSilentLocationPing: (a) => recordSilentLocationPing(a[0]),
+    submitPengajuanRetur: (a) => submitPengajuanRetur(a[0]),
+    getPengajuanReturList: (a) => getPengajuanReturList(a[0], a[1]),
+    processApprovalRetur: (a) => processApprovalRetur(a[0], a[1], a[2], a[3])
+  };
+  if (!allowedActions[action]) {
+    throw new Error('Action API tidak dikenali: ' + action);
+  }
+  return allowedActions[action](args);
+}
+
+// ============================================
+// FUNGSI LOG AKTIVITAS (ACTIVITY LOG)
+// ============================================
+function logActivity(username, action) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName("ACTIVITY_LOG");
+    if (!sheet) {
+      sheet = ss.insertSheet("ACTIVITY_LOG");
+      sheet.appendRow(["TIMESTAMP", "USER", "AKTIVITAS"]);
+      sheet.getRange("A1:C1").setFontWeight("bold").setBackground("#f8fafc");
+    }
+    sheet.insertRowAfter(1);
+    const timeWIB = Utilities.formatDate(new Date(), "Asia/Jakarta", "dd-MMM-yyyy HH:mm:ss") + " WIB";
+    sheet.getRange(2, 1, 1, 3).setValues([[timeWIB, username, action]]);
+  } catch (e) {
+    console.error("Gagal menyimpan log:", e);
+  }
+}
+
+function initUsersSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName("USERS");
+  if (!sheet) {
+    sheet = ss.insertSheet("USERS");
+    sheet.appendRow(["USERNAME", "PASSWORD", "ROLE", "UNIT"]);
+    sheet.getRange("A1:D1").setFontWeight("bold").setBackground("#f8fafc");
+  } else {
+    if (sheet.getLastColumn() < 4) {
+      sheet.getRange(1, 4).setValue("UNIT").setFontWeight("bold");
+    }
+  }
+  return sheet;
+}
+
+function registerUser(username, password) {
+  const sheet = initUsersSheet();
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0].toString().toLowerCase() === username.toLowerCase()) {
+      return { success: false, message: "Username sudah terdaftar!" };
+    }
+  }
+  const role = data.length === 1 ? 'admin' : 'user';
+  sheet.appendRow([username, password, role, ""]);
+  logActivity(username, "Mendaftarkan Akun Baru");
+  return { success: true, message: "Registrasi berhasil! Silakan login." };
+}
+
+function loginUser(username, password) {
+  const sheet = initUsersSheet();
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0].toString() === username && data[i][1].toString() === password) {
+      logActivity(username, "Login ke Sistem");
+      return {
+        success: true,
+        role: data[i][2].toString(),
+        username: username,
+        unit: data[i][3] ? data[i][3].toString() : ""
+      };
+    }
+  }
+  return { success: false, message: "Username atau Password salah!" };
+}
+
+function getAdminPanelData() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const userSheet = ss.getSheetByName("USERS");
+  const userData = userSheet ? userSheet.getDataRange().getValues().slice(1) : [];
+
+  const logSheet = ss.getSheetByName("ACTIVITY_LOG");
+  let logData = [];
+  if (logSheet) {
+    const range = logSheet.getDataRange();
+    if (range.getNumRows() > 1) {
+      logData = range.getDisplayValues().slice(1, 51);
+    }
+  }
+  return { users: userData, logs: logData };
+}
+
+function updateUserRole(adminUser, targetUser, newRole, newUnit) {
+  const sheet = initUsersSheet();
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0].toString() === targetUser) {
+      sheet.getRange(i + 1, 3).setValue(newRole);
+      sheet.getRange(i + 1, 4).setValue(newUnit || "");
+      const unitLog = newUnit ? `(Unit: ${newUnit})` : "";
+      logActivity(adminUser, `Update akun [${targetUser}] -> Role: ${newRole.toUpperCase()} ${unitLog}`);
+      return { success: true, message: `Akun ${targetUser} berhasil diperbarui.` };
+    }
+  }
+  return { success: false, message: "User tidak ditemukan" };
+}
+
+// ============================================
+// PEMBERSIH CACHE SERVER (REAL-TIME INVALIDATION)
+// ============================================
+function clearAppCache(unit) {
+  const cache = CacheService.getScriptCache();
+  const baseKeys = ['app_data_all_all', 'app_data_admin_all', 'app_data_user_all'];
+
+  if (unit) {
+    const cleanUnit = String(unit).trim().toLowerCase();
+    baseKeys.push(`app_data_driver_${cleanUnit}`);
+    baseKeys.push(`app_data_admin_${cleanUnit}`);
+    baseKeys.push(`app_data_user_${cleanUnit}`);
+  }
+
+  const allKeysToRemove = [];
+  baseKeys.forEach(k => {
+    allKeysToRemove.push(k);
+    for (let p = 0; p < 10; p++) {
+      allKeysToRemove.push(`${k}_part_${p}`);
+    }
+  });
+
+  cache.removeAll(allKeysToRemove);
+}
+
+// ============================================
+// DATA TARIKAN UTAMA SUPER CEPAT (OPTIMIZED)
+// ============================================
+function getAppFullData(role, unitFilter, forceRefresh) {
+  const cache = CacheService.getScriptCache();
+  const safeRole = String(role || 'all').trim().toLowerCase();
+  const safeUnit = String(unitFilter || 'all').trim().toLowerCase();
+  const cacheKey = `app_data_${safeRole}_${safeUnit}`;
+
+  if (forceRefresh === true) {
+    clearAppCache(safeUnit !== 'all' ? safeUnit : '');
+  }
+
+  const cachedMeta = forceRefresh === true ? null : cache.get(cacheKey);
+  if (cachedMeta) {
+    try {
+      if (cachedMeta.startsWith('CHUNKED:')) {
+        const totalChunks = parseInt(cachedMeta.split(':')[1], 10);
+        const chunkKeys = [];
+        for (let c = 0; c < totalChunks; c++) chunkKeys.push(`${cacheKey}_part_${c}`);
+        const chunksMap = cache.getAll(chunkKeys);
+        let fullJson = '';
+        let complete = true;
+        for (let c = 0; c < totalChunks; c++) {
+          if (!chunksMap[chunkKeys[c]]) { complete = false; break; }
+          fullJson += chunksMap[chunkKeys[c]];
+        }
+        if (complete && fullJson) return JSON.parse(fullJson);
+      } else {
+        return JSON.parse(cachedMeta);
+      }
+    } catch (e) {}
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const isDriver = (safeRole === 'driver' && safeUnit !== 'all' && safeUnit !== '');
+  const targetUnit = isDriver ? safeUnit : '';
+
+  const formatFastDate = (val) => {
+    if (!val) return '';
+    if (val instanceof Date) {
+      const wib = new Date(val.getTime() + (7 * 3600 * 1000));
+      const y = wib.getUTCFullYear();
+      const m = String(wib.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(wib.getUTCDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+    const s = String(val).trim();
+    const dmy = s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+    if (dmy) {
+      return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+    }
+    return s;
+  };
+
+  // AMBIL LOG WAKTU STATUS (JAM TERKIRIM & JAM BATAL TURUN) - FAST PARSING
+  const statusTimeMap = {};
+  const tzOffsetMs = 7 * 3600 * 1000;
+  const fastExtractHHMM = (val) => {
+    if (!val) return '';
+    if (val instanceof Date) {
+      const d = new Date(val.getTime() + tzOffsetMs);
+      return String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0') + ' WIB';
+    }
+    const s = String(val);
+    const colonIdx = s.indexOf(':');
+    if (colonIdx >= 2) {
+      return s.substring(colonIdx - 2, colonIdx + 3) + ' WIB';
+    }
+    return s.trim();
+  };
+
+  const geotagSheet = ss.getSheetByName("GEOTAG_LOG");
+  if (geotagSheet && geotagSheet.getLastRow() > 1) {
+    const gLast = geotagSheet.getLastRow();
+    const gStart = Math.max(2, gLast - 350 + 1);
+    const gData = geotagSheet.getRange(gStart, 1, gLast - gStart + 1, 8).getValues();
+    for (let i = 0; i < gData.length; i++) {
+      const gSo = String(gData[i][4] || '').trim().toUpperCase();
+      const gStatus = String(gData[i][7] || '').trim();
+      if (!gSo || !gStatus || gStatus === '-') continue;
+      const ft = fastExtractHHMM(gData[i][0]);
+      if (ft) statusTimeMap[gSo] = { timeStr: ft, status: gStatus };
+    }
+  }
+
+  const actSheet = ss.getSheetByName("ACTIVITY_LOG");
+  if (actSheet && actSheet.getLastRow() > 1) {
+    const aLast = actSheet.getLastRow();
+    const aRows = Math.min(250, aLast - 1);
+    const aData = actSheet.getRange(2, 1, aRows, 3).getDisplayValues();
+    for (let i = aData.length - 1; i >= 0; i--) {
+      const aAct = String(aData[i][2] || '');
+      const b1 = aAct.indexOf('[');
+      const b2 = aAct.indexOf(']', b1 + 1);
+      if (b1 > -1 && b2 > b1) {
+        const sKey = aAct.substring(b1 + 1, b2).trim().toUpperCase();
+        if (!statusTimeMap[sKey]) {
+          const ft = fastExtractHHMM(aData[i][0]);
+          if (ft) statusTimeMap[sKey] = { timeStr: ft, status: '' };
+        }
+      }
+    }
+  }
+
+  // BACA SHEET MAPS (KOLOM A: NAMA TOKO, B: LANG, C: LONG, D: LINK G.MAPS)
+  const mapsSheet = ss.getSheetByName("MAPS");
+  const mapsLookup = {};
+  const normalizeStoreKey = (name) => {
+    return String(name || '')
+      .toUpperCase()
+      .replace(/^(GTC\s+)?KNZ\s+SUKABUMI\s*-\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  };
+
+  if (mapsSheet && mapsSheet.getLastRow() > 1) {
+    const lastRowMaps = mapsSheet.getLastRow();
+    const colsMaps = Math.max(4, mapsSheet.getLastColumn());
+    const mapsValues = mapsSheet.getRange(2, 1, lastRowMaps - 1, colsMaps).getValues();
+    const mapsRichText = mapsSheet.getRange(2, 4, lastRowMaps - 1, 1).getRichTextValues();
+
+    for (let i = 0; i < mapsValues.length; i++) {
+      const rawName = String(mapsValues[i][0] || '').trim();
+      if (!rawName) continue;
+
+      const latStr = String(mapsValues[i][1] || '').trim();
+      const lngStr = String(mapsValues[i][2] || '').trim();
+      let linkStr = String(mapsValues[i][3] || '').trim();
+
+      if (!linkStr && mapsRichText[i] && mapsRichText[i][0]) {
+        const rtUrl = mapsRichText[i][0].getLinkUrl();
+        if (rtUrl) linkStr = String(rtUrl).trim();
+      }
+      if (!linkStr && latStr && lngStr) {
+        linkStr = `https://www.google.com/maps?q=${latStr},${lngStr}`;
+      }
+
+      const mapObj = {
+        namaToko: rawName,
+        lat: latStr,
+        lng: lngStr,
+        link: linkStr
+      };
+
+      mapsLookup[rawName.toUpperCase()] = mapObj;
+      const normKey = normalizeStoreKey(rawName);
+      if (normKey && !mapsLookup[normKey]) {
+        mapsLookup[normKey] = mapObj;
+      }
+    }
+  }
+
+  const mutasiSheet = ss.getSheetByName("MUTASI");
+  if (!mutasiSheet) throw new Error("Sheet 'MUTASI' tidak ditemukan!");
+
+  const lastRowM = mutasiSheet.getLastRow();
+  const mutasiResult = [];
+  const validSoSet = new Set();
+
+  if (lastRowM > 1) {
+    const colsToRead = Math.max(16, mutasiSheet.getLastColumn());
+    const mData = mutasiSheet.getRange(2, 1, lastRowM - 1, colsToRead).getValues();
+    const lenM = mData.length;
+
+    for (let i = 0; i < lenM; i++) {
+      const row = mData[i];
+      const rawSo = row[0];
+      if (rawSo === '' || rawSo === null || rawSo === undefined) continue;
+
+      const noSo = String(rawSo).trim();
+      if (noSo === '') continue;
+
+      const rowUnit = String(row[9] || '').trim();
+      if (isDriver && rowUnit.toLowerCase() !== targetUnit) continue;
+
+      const soUpper = noSo.toUpperCase();
+      validSoSet.add(soUpper);
+
+      const rawNom = row[4];
+      const nomFormatted = typeof rawNom === 'number'
+        ? rawNom.toLocaleString('en-US')
+        : String(rawNom || '0').trim();
+
+      const namaTokoStr = String(row[3] || '').trim();
+      const ketStr = String(row[5] || '').trim();
+      const timeInfo = (ketStr !== '' && statusTimeMap[soUpper]) ? statusTimeMap[soUpper].timeStr : '';
+
+      const matchedMap = mapsLookup[namaTokoStr.toUpperCase()] || mapsLookup[normalizeStoreKey(namaTokoStr)] || null;
+
+      mutasiResult.push({
+        rowIdx: i + 2,
+        noSo: noSo,
+        noDelivery: String(row[1] || '').trim(),
+        tglDo: formatFastDate(row[2]),
+        namaToko: namaTokoStr,
+        nominal: nomFormatted,
+        keterangan: ketStr,
+        status: String(row[6] || '').trim(),
+        reason: String(row[7] || '').trim(),
+        noFaktur: String(row[8] || '').trim(),
+        unit: rowUnit,
+        sales: String(row[10] || '').trim(),
+        tglKirim: formatFastDate(row[11]),
+        mixTunai: Number(row[12]) || 0,
+        mixTransfer: Number(row[13]) || 0,
+        dokumenFisik: String(row[14] || '').trim(),
+        verifTransfer: String(row[15] || '').trim(),
+        jamUpdate: timeInfo,
+        mapsLink: matchedMap ? matchedMap.link : '',
+        mapsLat: matchedMap ? matchedMap.lat : '',
+        mapsLng: matchedMap ? matchedMap.lng : ''
+      });
+    }
+  }
+
+  const pesananSheet = ss.getSheetByName("DATA PESANAN");
+  const pesananResult = [];
+
+  if (pesananSheet && validSoSet.size > 0) {
+    const lastRowP = pesananSheet.getLastRow();
+    if (lastRowP > 1) {
+      const pData = pesananSheet.getRange(2, 1, lastRowP - 1, 9).getValues();
+      const lenP = pData.length;
+
+      for (let i = 0; i < lenP; i++) {
+        const pRow = pData[i];
+        const rawPSo = pRow[0];
+        if (rawPSo === '' || rawPSo === null || rawPSo === undefined) continue;
+
+        const pNoSo = String(rawPSo).trim();
+        if (pNoSo !== '' && validSoSet.has(pNoSo.toUpperCase())) {
+          pesananResult.push({
+            noSo: pNoSo,
+            sku: String(pRow[3] || '').trim(),
+            namaBarang: String(pRow[4] || '').trim(),
+            qty: Number(pRow[5]) || 0,
+            sistemBayar: pRow[8] ? String(pRow[8]).trim() : ''
+          });
+        }
+      }
+    }
+  }
+
+  const finalResult = { mutasi: mutasiResult, pesanan: pesananResult };
+
+  try {
+    const strData = JSON.stringify(finalResult);
+    const CHUNK_SIZE = 90000;
+    if (strData.length <= CHUNK_SIZE) {
+      cache.put(cacheKey, strData, 300);
+    } else {
+      const totalChunks = Math.ceil(strData.length / CHUNK_SIZE);
+      if (totalChunks <= 10) {
+        const cacheBatch = {};
+        cacheBatch[cacheKey] = `CHUNKED:${totalChunks}`;
+        for (let c = 0; c < totalChunks; c++) {
+          cacheBatch[`${cacheKey}_part_${c}`] = strData.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+        }
+        cache.putAll(cacheBatch, 300);
+      }
+    }
+  } catch (e) {}
+
+  return finalResult;
+}
+
+// ============================================
+// DATA UPDATE, RESET, VERIFIKASI TRANSFER & DAILY CLOSE
+// ============================================
+function updateData(noSoTarget, keterangan, reason, tglKirim, mixTunai, mixTransfer, username) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(8000);
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("MUTASI");
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) throw new Error("Data mutasi kosong.");
+
+    const targetClean = noSoTarget.toString().trim().toUpperCase();
+    let rowIdx = -1;
+
+    // Fast lookup via TextFinder di Kolom A
+    const foundCell = sheet.getRange(2, 1, lastRow - 1, 1)
+      .createTextFinder(noSoTarget.toString().trim())
+      .matchEntireCell(true)
+      .findNext();
+    if (foundCell) {
+      rowIdx = foundCell.getRow();
+    } else {
+      const colA = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      for (let i = 0; i < colA.length; i++) {
+        if (String(colA[i][0] || '').trim().toUpperCase() === targetClean) {
+          rowIdx = i + 2;
+          break;
+        }
+      }
+    }
+
+    if (rowIdx === -1) {
+      throw new Error("Nomor SO " + noSoTarget + " tidak ditemukan atau sudah di-close.");
+    }
+
+    const rowValues = sheet.getRange(rowIdx, 1, 1, 16).getValues()[0];
+    const unitArmada = String(rowValues[9] || "").trim();
+
+    const prevKet = String(rowValues[5] || "").trim();
+    const isEdit = prevKet !== "";
+
+    if (keterangan !== 'Transfer' && keterangan !== 'Mix Payment') {
+      rowValues[15] = "";
+    }
+
+    rowValues[5] = keterangan;
+    rowValues[7] = reason;
+    rowValues[11] = tglKirim;
+    rowValues[12] = mixTunai || 0;
+    rowValues[13] = mixTransfer || 0;
+    sheet.getRange(rowIdx, 1, 1, 16).setValues([rowValues]);
+
+    const jamWib = Utilities.formatDate(new Date(), "Asia/Jakarta", "HH:mm") + " WIB";
+    clearAppCache(unitArmada);
+
+    if (isEdit) {
+      logActivity(username, `EDIT ULANG SO [${noSoTarget}] -> ${keterangan} (perubahan dicatat sistem)`);
+    } else {
+      logActivity(username, `Update SO [${noSoTarget}] -> ${keterangan}`);
+    }
+
+    return { 
+      success: true, 
+      jamUpdate: jamWib,
+      message: isEdit ? "Data berhasil diperbarui!" : "Data berhasil disimpan!" 
+    };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function toggleVerifyTransfer(noSoTarget, isVerified, adminUsername) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName("MUTASI");
+    if (!sheet) return { success: false, message: "Sheet 'MUTASI' tidak ditemukan!" };
+
+    const headerP = sheet.getRange(1, 16).getValue();
+    if (!headerP) {
+      sheet.getRange(1, 16).setValue("VERIFIKASI TRANSFER").setFontWeight("bold");
+    }
+
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return { success: false, message: "Data mutasi kosong." };
+
+    const data = sheet.getRange(2, 1, lastRow - 1, 10).getValues();
+    const targetClean = String(noSoTarget || "").trim().toUpperCase();
+
+    for (let i = 0; i < data.length; i++) {
+      if (String(data[i][0] || "").trim().toUpperCase() === targetClean) {
+        const rowNum = i + 2;
+        const unitArmada = String(data[i][9] || "").trim();
+        const timeWIB = Utilities.formatDate(new Date(), "Asia/Jakarta", "dd/MM HH:mm");
+        const statusText = isVerified ? `TERVERIFIKASI (${adminUsername} - ${timeWIB})` : "";
+
+        sheet.getRange(rowNum, 16).setValue(statusText);
+
+        clearAppCache(unitArmada);
+        logActivity(
+          adminUsername,
+          isVerified
+            ? `Verifikasi Pembayaran Transfer SO [${noSoTarget}] -> SUDAH DIPROSES`
+            : `Batal Verifikasi Transfer SO [${noSoTarget}] -> BELUM DIPROSES`
+        );
+
+        return {
+          success: true,
+          verifTransfer: statusText,
+          message: isVerified
+            ? `Transfer SO ${noSoTarget} ditandai Sudah Diproses.`
+            : `Verifikasi transfer SO ${noSoTarget} dibatalkan.`
+        };
+      }
+    }
+
+    return { success: false, message: `No SO ${noSoTarget} tidak ditemukan.` };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function resetPaymentData(noSo, adminUsername) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("MUTASI");
+  if (!sheet) return { success: false, message: "Sheet 'MUTASI' tidak ditemukan!" };
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { success: false, message: "Data kosong." };
+
+  const data = sheet.getRange(2, 1, lastRow - 1, 10).getValues();
+  for (let i = 0; i < data.length; i++) {
+    if (String(data[i][0]).trim() === String(noSo).trim()) {
+      const rowNum = i + 2;
+      const unitArmada = String(data[i][9]).trim();
+
+      sheet.getRange(rowNum, 6, 1, 3).clearContent();
+      sheet.getRange(rowNum, 12, 1, 3).clearContent();
+      sheet.getRange(rowNum, 16).clearContent();
+
+      clearAppCache(unitArmada);
+      logActivity(adminUsername, `Reset pembayaran & tanggal kirim untuk SO: ${noSo}`);
+      return { success: true, message: `Data pembayaran SO ${noSo} berhasil dihapus (reset ke Menunggu).` };
+    }
+  }
+  return { success: false, message: `No SO ${noSo} tidak ditemukan.` };
+}
+
+function verifyDocumentFisik(noSoStr, username) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("MUTASI");
+  if (!sheet) return { success: false, message: "Sheet Mutasi tidak ditemukan." };
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { success: false, message: "Data mutasi kosong." };
+
+  const data = sheet.getRange(2, 1, lastRow - 1, 10).getValues();
+  const targetClean = noSoStr.toString().trim().toUpperCase();
+
+  for (let i = 0; i < data.length; i++) {
+    if (data[i][0].toString().trim().toUpperCase() === targetClean ||
+        data[i][1].toString().trim().toUpperCase() === targetClean) {
+      const unitArmada = String(data[i][9] || "").trim();
+      sheet.getRange(i + 2, 15).setValue("ADA (Terverifikasi)");
+      clearAppCache(unitArmada);
+      logActivity(username, `Verifikasi Fisik Dokumen SO [${data[i][0]}]`);
+      return { success: true, message: `Dokumen ${noSoStr} Terverifikasi!` };
+    }
+  }
+  return { success: false, message: `Dokumen ${noSoStr} tidak ditemukan hari ini.` };
+}
+
+function runDailyClose(username) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const mutasiSheet = ss.getSheetByName("MUTASI");
+    if (!mutasiSheet) return { success: false, count: 0, message: "Sheet MUTASI tidak ditemukan." };
+
+    const lastRow = mutasiSheet.getLastRow();
+    const numCols = Math.max(16, mutasiSheet.getLastColumn());
+    if (lastRow < 2) return { success: false, count: 0, message: "Tidak ada data yang siap di-close hari ini." };
+
+    const mutasiHeader = mutasiSheet.getRange(1, 1, 1, numCols).getValues()[0];
+    let historySheet = ss.getSheetByName("HISTORY");
+    if (!historySheet) {
+      historySheet = ss.insertSheet("HISTORY");
+      historySheet.getRange(1, 1, 1, numCols).setValues([mutasiHeader]).setFontWeight("bold").setBackground("#f8fafc");
+    }
+
+    const data = mutasiSheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    const rowsToMove = [];
+    const rowsToKeep = [];
+    const affectedUnits = new Set();
+
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i];
+      const noSo = String(row[0] || "").trim();
+      const keterangan = String(row[5] || "").trim();
+      if (noSo === "") continue;
+
+      if (keterangan !== "" && keterangan !== "Barang Tidak Turun") {
+        rowsToMove.push(row);
+        if (row[9]) affectedUnits.add(String(row[9]).trim());
+      } else {
+        rowsToKeep.push(row);
+      }
+    }
+
+    if (rowsToMove.length === 0) {
+      return { success: false, count: 0, message: "Tidak ada data yang siap di-close hari ini." };
+    }
+
+    // 1. Tulis sekaligus ke sheet HISTORY (1 operasi batch super cepat)
+    historySheet.getRange(historySheet.getLastRow() + 1, 1, rowsToMove.length, numCols).setValues(rowsToMove);
+
+    // 2. Timpa ulang sheet MUTASI hanya dengan baris yang tersisa (tanpa deleteRow satu per satu)
+    mutasiSheet.getRange(2, 1, lastRow - 1, numCols).clearContent();
+    if (rowsToKeep.length > 0) {
+      mutasiSheet.getRange(2, 1, rowsToKeep.length, numCols).setValues(rowsToKeep);
+    }
+
+    affectedUnits.forEach(u => clearAppCache(u));
+    clearAppCache();
+    logActivity(username, `Tutup Harian (${rowsToMove.length} SO Transit)`);
+    return { success: true, count: rowsToMove.length, message: `${rowsToMove.length} dokumen berhasil ditransit ke HISTORY.` };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ============================================
+// KPI DRIVER
+// ============================================
+function saveKPIDriver(tgl, unit, bbm, jarak, username) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let allData = [];
+  const mutasiSheet = ss.getSheetByName("MUTASI");
+  if (mutasiSheet) {
+    const mData = mutasiSheet.getDataRange().getDisplayValues();
+    for (let i = 1; i < mData.length; i++) allData.push(mData[i]);
+  }
+  const historySheet = ss.getSheetByName("HISTORY");
+  if (historySheet) {
+    const hData = historySheet.getDataRange().getDisplayValues();
+    for (let i = 1; i < hData.length; i++) allData.push(hData[i]);
+  }
+
+  const targetTokos = new Set(); const sampaiTokos = new Set(); const berhasilTokos = new Set();
+  allData.forEach(row => {
+    const rNoSo = row[0].toString().trim(); const rToko = row[3].toString().trim();
+    const rKet = row[5].toString().trim(); const rUnit = row[9].toString().trim();
+    const rTglKirim = row[11].toString().trim();
+
+    if (rNoSo !== "" && rUnit === unit) {
+      const isDateMatch = rTglKirim.includes(tgl) || (rTglKirim === "" && mutasiSheet);
+      if (isDateMatch) {
+        targetTokos.add(rToko);
+        if (rKet !== "") {
+          sampaiTokos.add(rToko);
+          if (rKet !== "Barang Tidak Turun") berhasilTokos.add(rToko);
+        }
+      }
+    }
+  });
+
+  const target = targetTokos.size; const sampai = sampaiTokos.size; const berhasil = berhasilTokos.size;
+  let sheet = ss.getSheetByName("KPI_DRIVER");
+  if (!sheet) {
+    sheet = ss.insertSheet("KPI_DRIVER");
+    sheet.appendRow(["TANGGAL", "UNIT ARMADA", "TARGET KIRIM (TOKO)", "SAMPAI LOKASI", "BERHASIL PAYMENT", "KONSUMSI BBM (LITER)", "JARAK TEMPUH (KM)"]);
+    sheet.getRange("A1:G1").setFontWeight("bold").setBackground("#f8fafc");
+  }
+
+  const kpiData = sheet.getDataRange().getDisplayValues();
+  let rowIndex = -1;
+  for (let i = 1; i < kpiData.length; i++) {
+    if (kpiData[i][0].includes(tgl) && kpiData[i][1] === unit) { rowIndex = i + 1; break; }
+  }
+
+  if (rowIndex > -1) sheet.getRange(rowIndex, 3, 1, 5).setValues([[target, sampai, berhasil, bbm, jarak]]);
+  else sheet.appendRow([tgl, unit, target, sampai, berhasil, bbm, jarak]);
+
+  logActivity(username, `Update KPI ${unit} tgl ${tgl}`);
+  return { success: true, message: `Data KPI Disimpan!\n\nTarget: ${target} Toko\nSampai: ${sampai} Toko\nPayment: ${berhasil} Toko` };
+}
+
+function getKPIDriver() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("KPI_DRIVER");
+  if (!sheet) return [];
+
+  const data = sheet.getDataRange().getDisplayValues();
+  const result = [];
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0].toString().trim() !== "") {
+      result.push({
+        tgl: data[i][0], unit: data[i][1],
+        target: Number(data[i][2].toString().replace(/,/g, '')) || 0,
+        sampai: Number(data[i][3].toString().replace(/,/g, '')) || 0,
+        berhasil: Number(data[i][4].toString().replace(/,/g, '')) || 0,
+        bbm: Number(data[i][5].toString().replace(/,/g, '')) || 0,
+        jarak: Number(data[i][6].toString().replace(/,/g, '')) || 0
+      });
+    }
+  }
+  return result;
+}
+
+// ============================================
+// FUNGSI ADMIN: UPLOAD DATA EXCEL & UBAH DRIVER
+// ============================================
+function uploadMutasiData(payloadString, username) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const dataArray = JSON.parse(payloadString);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName("MUTASI");
+    if (!sheet) throw new Error("Sheet MUTASI tidak ditemukan.");
+
+    const numCols = Math.max(16, sheet.getLastColumn());
+    const rowsToAppend = [];
+    const affectedUnits = new Set();
+    dataArray.forEach(row => {
+      const newRow = new Array(numCols).fill("");
+      newRow[0] = row[0] || "";
+      newRow[1] = row[1] || "";
+      newRow[2] = row[2] || "";
+      newRow[3] = row[3] || "";
+      newRow[4] = row[4] || "";
+      newRow[8] = row[5] || "";
+      newRow[9] = row[6] || "";
+      newRow[10] = row[7] || "";
+      if (row[6]) affectedUnits.add(String(row[6]).trim());
+      rowsToAppend.push(newRow);
+    });
+
+    if (rowsToAppend.length > 0) {
+      sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, numCols).setValues(rowsToAppend);
+      affectedUnits.forEach(u => clearAppCache(u));
+      clearAppCache();
+    }
+
+    logActivity(username, `Upload Excel: Menambahkan ${rowsToAppend.length} SO baru.`);
+    return { success: true, message: `${rowsToAppend.length} data SO baru berhasil ditambahkan!` };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function changeDriverUnit(noSoTarget, newUnit, username) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("MUTASI");
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) throw new Error("Data kosong.");
+    const data = sheet.getRange(2, 1, lastRow - 1, 10).getValues();
+
+    let rowIdx = -1;
+    let oldUnit = "";
+    for (let i = 0; i < data.length; i++) {
+      if (data[i][0].toString().trim().toUpperCase() === noSoTarget.toString().trim().toUpperCase()) {
+        rowIdx = i + 2;
+        oldUnit = String(data[i][9] || "").trim();
+        break;
+      }
+    }
+    if (rowIdx === -1) throw new Error("Nomor SO tidak ditemukan di database.");
+
+    sheet.getRange(rowIdx, 10).setValue(newUnit);
+    clearAppCache(oldUnit);
+    clearAppCache(newUnit);
+    logActivity(username, `Ubah Driver SO [${noSoTarget}] menjadi -> ${newUnit}`);
+    return { success: true, message: `SO ${noSoTarget} berhasil dipindahkan ke armada ${newUnit}.` };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ============================================================
+// RIWAYAT LENGKAP & GEOTAGGING (SHEET: GEOTAG_LOG)
+// ============================================================
+function recordGeotagAction(payload) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName("GEOTAG_LOG");
+
+    if (!sheet) {
+      sheet = ss.insertSheet("GEOTAG_LOG");
+      const headers = [
+        "WAKTU (WIB)",
+        "USERNAME",
+        "ROLE",
+        "UNIT ARMADA",
+        "NO. SO",
+        "NAMA TOKO",
+        "TINDAKAN",
+        "STATUS PEMBAYARAN",
+        "NOMINAL",
+        "TUNAI",
+        "TRANSFER",
+        "TGL SETOR",
+        "REASON / CATATAN",
+        "KOORDINAT (LAT, LNG)",
+        "AKURASI (METER)",
+        "LINK GOOGLE MAPS"
+      ];
+      sheet.appendRow(headers);
+      sheet.getRange(1, 1, 1, headers.length)
+        .setFontWeight("bold")
+        .setBackground("#0f172a")
+        .setFontColor("#ffffff");
+      sheet.setFrozenRows(1);
+    }
+
+    const waktuWib = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+    const lat = payload.lat || "";
+    const lng = payload.lng || "";
+    const hasCoords = (lat !== "" && lng !== "");
+
+    const koordinatStr = hasCoords ? `${lat}, ${lng}` : (payload.gpsStatus || "GPS Tidak Tersedia");
+    const akurasiStr = payload.accuracy ? `${Math.round(payload.accuracy)} m` : "-";
+    const mapsUrl = hasCoords ? `https://www.google.com/maps?q=${lat},${lng}` : "-";
+
+    const rowData = [
+      waktuWib,
+      payload.username || "-",
+      String(payload.role || "-").toUpperCase(),
+      payload.unit || "-",
+      payload.noSo || "-",
+      payload.namaToko || "-",
+      payload.actionType || "Simpan Data",
+      payload.keterangan || "-",
+      Number(payload.nominal) || 0,
+      Number(payload.mixTunai) || 0,
+      Number(payload.mixTransfer) || 0,
+      payload.tglKirim || "-",
+      payload.reason || "-",
+      koordinatStr,
+      akurasiStr,
+      mapsUrl
+    ];
+
+    sheet.appendRow(rowData);
+  } catch (err) {
+    console.error("Gagal mencatat GEOTAG_LOG: " + err.message);
+  }
+}
+
+function getGeotagLogs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("GEOTAG_LOG");
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  const lastRow = sheet.getLastRow();
+  const maxRows = 200;
+  const startRow = Math.max(2, lastRow - maxRows + 1);
+  const numRows = lastRow - startRow + 1;
+
+  const data = sheet.getRange(startRow, 1, numRows, 16).getValues();
+  const result = [];
+
+  for (let i = data.length - 1; i >= 0; i--) {
+    const r = data[i];
+    const waktuStr = r[0] instanceof Date
+      ? Utilities.formatDate(r[0], "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss")
+      : String(r[0] || '-');
+
+    const tglSetorStr = r[11] instanceof Date
+      ? Utilities.formatDate(r[11], "Asia/Jakarta", "yyyy-MM-dd")
+      : String(r[11] || '-');
+
+    result.push({
+      waktu: waktuStr,
+      username: String(r[1] || '-'),
+      role: String(r[2] || '-'),
+      unit: String(r[3] || '-'),
+      noSo: String(r[4] || '-'),
+      namaToko: String(r[5] || '-'),
+      tindakan: String(r[6] || '-'),
+      statusBayar: String(r[7] || '-'),
+      nominal: Number(r[8]) || 0,
+      tunai: Number(r[9]) || 0,
+      transfer: Number(r[10]) || 0,
+      tglSetor: tglSetorStr,
+      reason: String(r[12] || '-'),
+      koordinat: String(r[13] || '-'),
+      akurasi: String(r[14] || '-'),
+      mapsUrl: String(r[15] || '-')
+    });
+  }
+
+  return result;
+}
+
+
+// ============================================================
+// PELACAKAN LOKASI REAL-TIME SAAT MEMBUKA WEB (GEOTAG_LOG)
+// ============================================================
+function recordSilentLocationPing(payload) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const userKey = String(payload.username || 'guest').trim().toLowerCase();
+    const throttleKey = `rt_ping_${userKey}`;
+    if (cache.get(throttleKey) && !payload.force) {
+      return { ok: true, throttled: true };
+    }
+    cache.put(throttleKey, '1', 45); // Maksimal 1 log otomatis per 45 detik per user agar sheet ringan
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName("GEOTAG_LOG");
+    if (!sheet) {
+      sheet = ss.insertSheet("GEOTAG_LOG");
+      const headers = [
+        "WAKTU (WIB)",
+        "USERNAME",
+        "ROLE",
+        "UNIT ARMADA",
+        "NO. SO",
+        "NAMA TOKO",
+        "TINDAKAN",
+        "STATUS PEMBAYARAN",
+        "NOMINAL",
+        "TUNAI",
+        "TRANSFER",
+        "TGL SETOR",
+        "REASON / CATATAN",
+        "KOORDINAT (LAT, LNG)",
+        "AKURASI (METER)",
+        "LINK GOOGLE MAPS"
+      ];
+      sheet.appendRow(headers);
+      sheet.getRange(1, 1, 1, headers.length)
+        .setFontWeight("bold")
+        .setBackground("#0f172a")
+        .setFontColor("#ffffff");
+      sheet.setFrozenRows(1);
+    }
+
+    const waktuWib = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+    const lat = payload.lat || "";
+    const lng = payload.lng || "";
+    const hasCoords = (lat !== "" && lng !== "");
+    if (!hasCoords) return { ok: false };
+
+    const koordinatStr = `${lat}, ${lng}`;
+    const akurasiStr = payload.accuracy ? `${Math.round(payload.accuracy)} m` : "-";
+    const mapsUrl = `https://www.google.com/maps?q=${lat},${lng}`;
+
+    sheet.appendRow([
+      waktuWib,
+      payload.username || "-",
+      String(payload.role || "-").toUpperCase(),
+      payload.unit || "-",
+      "-",
+      "-",
+      payload.eventLabel || "Pantau Lokasi Real-Time",
+      "-",
+      0,
+      0,
+      0,
+      "-",
+      payload.note || "Akses Halaman Web",
+      koordinatStr,
+      akurasiStr,
+      mapsUrl
+    ]);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false };
+  }
+}
+
+
+// ============================================================
+// FITUR PENGAJUAN & APPROVAL RETUR (DRIVER -> ADMIN)
+// ============================================================
+function initReturSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName("PENGAJUAN_RETUR");
+  if (!sheet) {
+    sheet = ss.insertSheet("PENGAJUAN_RETUR");
+    const headers = [
+      "ID_RETUR",
+      "WAKTU_PENGAJUAN",
+      "USERNAME_DRIVER",
+      "UNIT_ARMADA",
+      "JENIS_RETUR",       // "BATAL TURUN" atau "NON-BATAL TURUN"
+      "DAFTAR_SO",         // JSON daftar SO, Toko, Nominal & Reason per Toko/HSO
+      "RINGKASAN_BARANG",  // Detail barang per SKU
+      "TOTAL_QTY_PCS",
+      "TOTAL_NOMINAL",
+      "REASON",            // Ringkasan gabungan reason per toko
+      "STATUS",            // "PENDING", "APPROVED", "REJECTED"
+      "APPROVED_BY",
+      "WAKTU_APPROVAL"
+    ];
+    sheet.appendRow(headers);
+    sheet.getRange(1, 1, 1, headers.length)
+      .setFontWeight("bold")
+      .setBackground("#0f172a")
+      .setFontColor("#ffffff");
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function submitPengajuanRetur(payload) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const sheet = initReturSheet();
+    const waktuWib = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+    const idRetur = "RTR-" + Utilities.formatDate(new Date(), "Asia/Jakarta", "yyMMddHHmmss");
+
+    const items = payload.items || [];
+    if (items.length === 0) {
+      return { success: false, message: "Pilih minimal 1 toko / nomor HSO untuk diajukan retur." };
+    }
+
+    // Cek apakah ada pengajuan PENDING ganda untuk No SO yang sama
+    const existingData = sheet.getDataRange().getValues();
+    const pendingSoSet = new Set();
+    for (let i = 1; i < existingData.length; i++) {
+      if (String(existingData[i][10]).trim().toUpperCase() === "PENDING") {
+        try {
+          const parsedList = JSON.parse(existingData[i][5]);
+          parsedList.forEach(x => pendingSoSet.add(String(x.noSo).trim().toUpperCase()));
+        } catch (e) {}
+      }
+    }
+
+    const summaryReasons = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const soUpper = String(it.noSo || "").trim().toUpperCase();
+      if (pendingSoSet.has(soUpper)) {
+        return { success: false, message: `Nomor HSO/SO ${it.noSo} sudah dalam status menunggu approval Admin.` };
+      }
+
+      const itemReason = String(it.reason || "").trim() || "Batal Turun";
+      const cleanToko = String(it.namaToko || "").replace(/^(GTC\s+)?KNZ\s+SUKABUMI\s*-\s*/i, "").trim();
+      summaryReasons.push(`${cleanToko} (${it.noSo}): ${itemReason}`);
+    }
+
+    const combinedReason = summaryReasons.join(" | ");
+
+    sheet.appendRow([
+      idRetur,
+      waktuWib,
+      payload.username || "-",
+      payload.unit || "-",
+      payload.jenisRetur || "NON-BATAL TURUN",
+      JSON.stringify(items),
+      payload.ringkasanBarang || "-",
+      Number(payload.totalQtyPcs) || 0,
+      Number(payload.totalNominal) || 0,
+      combinedReason || "-",
+      "PENDING",
+      "-",
+      "-"
+    ]);
+
+    logActivity(
+      payload.username,
+      `Ajukan Retur [${idRetur}] (${payload.jenisRetur}) - ${items.length} HSO | Rp ${Number(payload.totalNominal || 0).toLocaleString('id-ID')}`
+    );
+
+    return {
+      success: true,
+      idRetur: idRetur,
+      message: `Pengajuan retur ${idRetur} berhasil dikirim dan menunggu persetujuan Admin.`
+    };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getPengajuanReturList(role, unitFilter) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName("PENGAJUAN_RETUR");
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  const data = sheet.getDataRange().getValues();
+  const isDriver = String(role || "").toLowerCase() === "driver";
+  const targetUnit = String(unitFilter || "").trim().toLowerCase();
+  const result = [];
+
+  for (let i = data.length - 1; i >= 1; i--) {
+    const r = data[i];
+    const rowUnit = String(r[3] || "").trim();
+    if (isDriver && targetUnit && rowUnit.toLowerCase() !== targetUnit) continue;
+
+    let parsedItems = [];
+    try { parsedItems = JSON.parse(r[5]); } catch (e) {}
+
+    const waktuStr = r[1] instanceof Date
+      ? Utilities.formatDate(r[1], "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss")
+      : String(r[1] || "-");
+
+    const waktuAppStr = r[12] instanceof Date
+      ? Utilities.formatDate(r[12], "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss")
+      : String(r[12] || "-");
+
+    result.push({
+      idRetur: String(r[0] || ""),
+      waktu: waktuStr,
+      driver: String(r[2] || ""),
+      unit: rowUnit,
+      jenisRetur: String(r[4] || ""),
+      items: parsedItems,
+      ringkasanBarang: String(r[6] || ""),
+      totalQtyPcs: Number(r[7]) || 0,
+      totalNominal: Number(r[8]) || 0,
+      reason: String(r[9] || "-"),
+      status: String(r[10] || "PENDING"),
+      approvedBy: String(r[11] || "-"),
+      waktuApproval: waktuAppStr
+    });
+  }
+  return result;
+}
+
+function processApprovalRetur(idRetur, isApproved, adminUsername, adminRole) {
+  if (String(adminRole || "").toLowerCase() !== "admin") {
+    return { success: false, message: "Akses ditolak! Hanya Admin yang dapat menyetujui pengajuan retur." };
+  }
+
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const returSheet = ss.getSheetByName("PENGAJUAN_RETUR");
+    if (!returSheet) return { success: false, message: "Sheet PENGAJUAN_RETUR tidak ditemukan." };
+
+    const rData = returSheet.getDataRange().getValues();
+    let targetRowIdx = -1;
+    let returRow = null;
+
+    for (let i = 1; i < rData.length; i++) {
+      if (String(rData[i][0]).trim() === String(idRetur).trim()) {
+        targetRowIdx = i + 1;
+        returRow = rData[i];
+        break;
+      }
+    }
+
+    if (targetRowIdx === -1) return { success: false, message: "ID Pengajuan Retur tidak ditemukan." };
+    if (String(returRow[10]).toUpperCase() !== "PENDING") {
+      return { success: false, message: `Pengajuan ini sudah berstatus ${returRow[10]}.` };
+    }
+
+    const waktuApp = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+    const newStatus = isApproved ? "APPROVED" : "REJECTED";
+
+    if (isApproved) {
+      let items = [];
+      try { items = JSON.parse(returRow[5]); } catch (e) {}
+      const soReasonMap = new Map();
+      items.forEach(it => {
+        soReasonMap.set(String(it.noSo).trim().toUpperCase(), String(it.reason || returRow[9] || "-").trim());
+      });
+
+      const mutasiSheet = ss.getSheetByName("MUTASI");
+      if (mutasiSheet && mutasiSheet.getLastRow() > 1) {
+        const numCols = mutasiSheet.getLastColumn();
+        const mutasiHeader = mutasiSheet.getRange(1, 1, 1, numCols).getValues()[0];
+
+        // Arsipkan ke sheet HISTORY_RETUR sebelum dihapus dari MUTASI
+        let histReturSheet = ss.getSheetByName("HISTORY_RETUR");
+        if (!histReturSheet) {
+          histReturSheet = ss.insertSheet("HISTORY_RETUR");
+          const extHeader = mutasiHeader.concat(["ID_RETUR", "JENIS_RETUR", "REASON_RETUR", "APPROVED_BY", "WAKTU_APPROVAL"]);
+          histReturSheet.getRange(1, 1, 1, extHeader.length).setValues([extHeader]).setFontWeight("bold").setBackground("#fef2f2");
+        }
+
+        const mValues = mutasiSheet.getDataRange().getValues();
+        const rowsToArchive = [];
+        const rowsToDelete = [];
+        const affectedUnits = new Set();
+
+        for (let i = mValues.length - 1; i >= 1; i--) {
+          const mSo = String(mValues[i][0] || "").trim().toUpperCase();
+          if (soReasonMap.has(mSo)) {
+            const archiveRow = mValues[i].slice(0, numCols);
+            while (archiveRow.length < numCols) archiveRow.push("");
+            archiveRow.push(idRetur, returRow[4], soReasonMap.get(mSo), adminUsername, waktuApp);
+            rowsToArchive.push(archiveRow);
+            rowsToDelete.push(i + 1);
+            if (mValues[i][9]) affectedUnits.add(String(mValues[i][9]).trim());
+          }
+        }
+
+        if (rowsToArchive.length > 0) {
+          rowsToArchive.reverse();
+          histReturSheet.getRange(histReturSheet.getLastRow() + 1, 1, rowsToArchive.length, rowsToArchive[0].length)
+            .setValues(rowsToArchive);
+          rowsToDelete.forEach(rIdx => mutasiSheet.deleteRow(rIdx));
+        }
+
+        affectedUnits.forEach(u => clearAppCache(u));
+        clearAppCache(String(returRow[3] || "").trim());
+      }
+    }
+
+    returSheet.getRange(targetRowIdx, 11, 1, 3).setValues([[newStatus, adminUsername, waktuApp]]);
+    logActivity(adminUsername, `${isApproved ? "APPROVE" : "TOLAK"} Pengajuan Retur [${idRetur}]`);
+
+    return {
+      success: true,
+      message: isApproved
+        ? `Retur ${idRetur} DISETUJUI. Stokan & daftar toko telah dikeluarkan dari hitungan driver.`
+        : `Pengajuan retur ${idRetur} telah DITOLAK.`
+    };
+  } catch (e) {
+    return { success: false, message: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
